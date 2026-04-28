@@ -320,9 +320,7 @@ def _extract_tensors_and_metadata(
     return tensors, metadata
 
 
-def _compute_dump_signature(
-    func_name: str, args: tuple, kwargs: dict
-) -> tuple:
+def _compute_dump_signature(func_name: str, args: tuple, kwargs: dict) -> tuple:
     """
     Build a hashable signature for a call based on input tensor shapes,
     dtypes, and scalar arguments. Used to dedup dumps in DEDUP mode.

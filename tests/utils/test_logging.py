@@ -584,5 +584,112 @@ class TestAPILogging:
             Path(log_file).unlink(missing_ok=True)
 
 
+class TestAPIDumpDedup:
+    """Test suite for the FLASHINFER_DUMP_DEDUP gating in api_logging."""
+
+    @pytest.fixture(autouse=True)
+    def setup_and_teardown(self):
+        """Reset DEDUP-related environment and reimport the module per test."""
+        original_dedup = os.environ.get("FLASHINFER_DUMP_DEDUP")
+        original_max = os.environ.get("FLASHINFER_DUMP_MAX_PER_KEY")
+
+        yield
+
+        for var, original in [
+            ("FLASHINFER_DUMP_DEDUP", original_dedup),
+            ("FLASHINFER_DUMP_MAX_PER_KEY", original_max),
+        ]:
+            if original is not None:
+                os.environ[var] = original
+            elif var in os.environ:
+                del os.environ[var]
+
+        if "flashinfer.api_logging" in sys.modules:
+            del sys.modules["flashinfer.api_logging"]
+
+    def _reload_module(self, dedup: bool, max_per_key: int = 2):
+        """Set env vars and reimport api_logging so module-level reads pick them up."""
+        os.environ["FLASHINFER_DUMP_DEDUP"] = "1" if dedup else "0"
+        os.environ["FLASHINFER_DUMP_MAX_PER_KEY"] = str(max_per_key)
+        if "flashinfer.api_logging" in sys.modules:
+            del sys.modules["flashinfer.api_logging"]
+        import flashinfer.api_logging as mod
+
+        return mod
+
+    def test_dedup_disabled_by_default(self):
+        """DEDUP=0 must never skip — preserves existing behavior for all callers."""
+        mod = self._reload_module(dedup=False)
+        tensor = torch.zeros(4, 8)
+
+        # Repeated calls with identical signature should never be skipped.
+        for _ in range(5):
+            assert (
+                mod._dedup_should_skip("rmsnorm", (tensor,), {}, self_id=None) is False
+            )
+
+        # Wrapper run() with no preceding plan() should also not skip.
+        assert (
+            mod._dedup_should_skip("MyWrapper.run", (tensor,), {}, self_id=12345)
+            is False
+        )
+
+    def test_plain_function_caps_at_max_per_key(self):
+        """DEDUP=1: same signature dumped at most MAX_PER_KEY times for plain APIs."""
+        mod = self._reload_module(dedup=True, max_per_key=2)
+        tensor = torch.zeros(4, 8)
+
+        results = [
+            mod._dedup_should_skip("rmsnorm", (tensor,), {}, self_id=None)
+            for _ in range(4)
+        ]
+        # First MAX_PER_KEY=2 calls dump (skip=False), rest are skipped.
+        assert results == [False, False, True, True]
+
+        # A different shape gets its own fresh budget.
+        tensor_other = torch.zeros(4, 16)
+        assert (
+            mod._dedup_should_skip("rmsnorm", (tensor_other,), {}, self_id=None)
+            is False
+        )
+
+    def test_wrapper_plan_run_pairing(self):
+        """plan() arms the next run() on the same wrapper; redundant layer runs skip."""
+        mod = self._reload_module(dedup=True, max_per_key=2)
+        wrapper_id = 42
+        indptr = torch.zeros(33, dtype=torch.int32)
+        indices = torch.zeros(4096, dtype=torch.int32)
+        q = torch.zeros(64, 32, 128, dtype=torch.float16)
+
+        # Forward step 1: plan → run (layer 0) → 15 redundant runs (layers 1..15).
+        plan = mod._dedup_should_skip(
+            "MyWrapper.plan", (indptr, indices), {}, self_id=wrapper_id
+        )
+        assert plan is False, "novel plan() must be kept"
+        run0 = mod._dedup_should_skip("MyWrapper.run", (q,), {}, self_id=wrapper_id)
+        assert run0 is False, "first run() after plan() must be kept (armed)"
+        for layer in range(1, 16):
+            run_n = mod._dedup_should_skip(
+                "MyWrapper.run", (q,), {}, self_id=wrapper_id
+            )
+            assert run_n is True, f"layer {layer} run() must skip (no longer armed)"
+
+        # Forward step 2 with same KV signature: plan still under cap → keep.
+        plan2 = mod._dedup_should_skip(
+            "MyWrapper.plan", (indptr, indices), {}, self_id=wrapper_id
+        )
+        assert plan2 is False
+        run2 = mod._dedup_should_skip("MyWrapper.run", (q,), {}, self_id=wrapper_id)
+        assert run2 is False
+
+        # Forward step 3: plan over MAX_PER_KEY=2 → skip; arm cleared, so run skips too.
+        plan3 = mod._dedup_should_skip(
+            "MyWrapper.plan", (indptr, indices), {}, self_id=wrapper_id
+        )
+        assert plan3 is True, "third plan() with same sig must skip (cap reached)"
+        run3 = mod._dedup_should_skip("MyWrapper.run", (q,), {}, self_id=wrapper_id)
+        assert run3 is True, "run() after skipped plan() must skip (no fresh arm)"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

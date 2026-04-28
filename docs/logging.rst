@@ -110,6 +110,14 @@ When FLASHINFER_LOGLEVEL is set to 10, the following environment variables can b
      - int
      - 0
      - Set to 1 to use safetensors format (no pickle, but loses stride info)
+   * - ``FLASHINFER_DUMP_DEDUP``
+     - int
+     - 0
+     - Set to 1 to skip dumps whose input shape signature has already been captured (see below)
+   * - ``FLASHINFER_DUMP_MAX_PER_KEY``
+     - int
+     - 2
+     - Maximum dumps retained per unique input shape signature when ``FLASHINFER_DUMP_DEDUP=1``
 
 SafeTensors Format (Optional)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -216,6 +224,48 @@ This is especially useful when running end-to-end inference with many API calls 
      - Exact match for ``mm_fp8`` function
    * - ``single_*``
      - ``single_decode_with_kv_cache``, ``single_prefill_with_kv_cache``
+
+Dump Deduplication (Optional)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Long-running workloads (especially transformer forward passes) typically call the same
+FlashInfer API many times with **structurally identical** inputs — for example, every
+transformer layer in one forward step calls ``BatchDecodeWithPagedKVCacheWrapper.run``
+with the same paged-KV indptrs, indices, and tensor shapes. Dumping every such call
+produces large amounts of redundant data on disk.
+
+Set ``FLASHINFER_DUMP_DEDUP=1`` to keep at most ``FLASHINFER_DUMP_MAX_PER_KEY`` dumps
+per unique input *shape signature* (default cap: 2):
+
+.. code-block:: bash
+
+    export FLASHINFER_LOGLEVEL=10
+    export FLASHINFER_DUMP_DEDUP=1
+    export FLASHINFER_DUMP_MAX_PER_KEY=2   # default
+
+**Shape signature** is a tuple of ``(func_name, tensor_shapes, tensor_dtypes,
+scalar_args)`` — content of integer/float tensors is not part of the key. Two calls
+collapse to the same signature iff every argument matches in shape and dtype.
+
+**Plan/Run pairing for wrapper APIs**: For wrapper classes that follow the
+plan/run pattern (e.g. ``BatchDecodeWithPagedKVCacheWrapper``), each ``plan()`` call
+*arms* the next ``run()``/``forward()``/``forward_return_lse()`` on the same wrapper.
+The first run after a kept plan is dumped; subsequent layer-redundant runs on the same
+wrapper are skipped until the next plan arms it again. This preserves the plan/run
+pairs that downstream replay and sanitization tools expect.
+
+**Notes and limitations**:
+
+- Default ``FLASHINFER_DUMP_DEDUP=0`` preserves existing behavior — every call dumped
+  subject to the global ``FLASHINFER_DUMP_MAX_COUNT`` cap.
+- State is per-process. Under tensor parallelism each rank maintains its own
+  per-signature counter, so the across-rank dump volume is approximately
+  ``num_ranks * MAX_PER_KEY`` per signature.
+- Same-shape calls with different *tensor values* are treated as identical signatures
+  and only ``MAX_PER_KEY`` are kept. Increase ``FLASHINFER_DUMP_MAX_PER_KEY`` if your
+  downstream analysis is sensitive to content distribution under fixed shapes.
+- ``FLASHINFER_DUMP_MAX_COUNT`` and ``FLASHINFER_DUMP_MAX_SIZE_GB`` still apply as
+  global hard caps.
 
 Process ID Substitution
 ^^^^^^^^^^^^^^^^^^^^^^^^
