@@ -251,19 +251,16 @@ collapse to the same signature iff every argument matches in shape and dtype.
 plan/run pattern (e.g. ``BatchDecodeWithPagedKVCacheWrapper``), each ``plan()`` call
 *arms* the next ``run()``/``forward()``/``forward_return_lse()`` on the same wrapper.
 The first run after a kept plan is dumped; subsequent layer-redundant runs on the same
-wrapper are skipped until the next plan arms it again. This preserves the plan/run
-pairs that downstream replay and sanitization tools expect.
+wrapper are skipped until the next plan arms it again, preserving plan/run pairing.
 
 **Notes and limitations**:
 
-- Default ``FLASHINFER_DUMP_DEDUP=0`` preserves existing behavior — every call dumped
-  subject to the global ``FLASHINFER_DUMP_MAX_COUNT`` cap.
 - State is per-process. Under tensor parallelism each rank maintains its own
-  per-signature counter, so the across-rank dump volume is approximately
+  per-signature counter, so the total dump volume is approximately
   ``num_ranks * MAX_PER_KEY`` per signature.
-- Same-shape calls with different *tensor values* are treated as identical signatures
-  and only ``MAX_PER_KEY`` are kept. Increase ``FLASHINFER_DUMP_MAX_PER_KEY`` if your
-  downstream analysis is sensitive to content distribution under fixed shapes.
+- Same-shape calls with different *tensor values* collapse to the same signature
+  and only ``MAX_PER_KEY`` are kept. Raise ``FLASHINFER_DUMP_MAX_PER_KEY`` if you
+  need value diversity under fixed shapes.
 - ``FLASHINFER_DUMP_MAX_COUNT`` and ``FLASHINFER_DUMP_MAX_SIZE_GB`` still apply as
   global hard caps.
 

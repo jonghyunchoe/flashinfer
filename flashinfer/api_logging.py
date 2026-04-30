@@ -62,10 +62,7 @@ _DUMP_EXCLUDE_PATTERNS = [p.strip() for p in _DUMP_EXCLUDE.split(",") if p.strip
 # SafeTensors format option (default: use torch.save which preserves stride/contiguity)
 _DUMP_SAFETENSORS = os.environ.get("FLASHINFER_DUMP_SAFETENSORS", "0") == "1"
 
-# Dedup mode: skip dumps whose input shape signature has already been captured
-# MAX_PER_KEY times. For wrapper-class APIs, a plan() dump arms the immediately
-# following run()/forward() on the same wrapper so that paired calls survive
-# the gate together; un-armed runs are skipped.
+# Dedup mode: gate dumps by input shape signature.
 _DUMP_DEDUP = os.environ.get("FLASHINFER_DUMP_DEDUP", "0") == "1"
 _DUMP_MAX_PER_KEY = int(os.environ.get("FLASHINFER_DUMP_MAX_PER_KEY", "2"))
 _PLAN_SUFFIX = ".plan"
@@ -75,8 +72,8 @@ _RUN_SUFFIXES = (".run", ".forward", ".forward_return_lse")
 _dump_count = 0
 _dump_total_size_bytes = 0
 _dump_call_counter = {}  # Track call count per function
-_dump_seen_keys: Dict[tuple, int] = {}  # signature -> dump count (dedup mode)
-_dump_armed: Dict[int, bool] = {}  # wrapper self_id -> armed flag (dedup mode)
+_dump_seen_keys: Dict[tuple, int] = {}  # Dump count per shape signature (dedup)
+_dump_pending_run = set()  # Wrapper self_ids whose next run() should dump (dedup)
 _session_jsonl_initialized = False  # Track if session.jsonl header was written
 
 # Create logger using Python's logging library
@@ -144,10 +141,7 @@ def _warn_dump():
         if _DUMP_EXCLUDE_PATTERNS:
             print(f"Exclude filter: {_DUMP_EXCLUDE_PATTERNS}")
         if _DUMP_DEDUP:
-            print(
-                f"Dedup mode: enabled (max {_DUMP_MAX_PER_KEY} dumps per shape signature; "
-                f"wrapper run() paired with most recent plan() on same wrapper)"
-            )
+            print(f"Dedup: max {_DUMP_MAX_PER_KEY}/signature")
         print("=" * 80)
 
 
@@ -322,11 +316,8 @@ def _extract_tensors_and_metadata(
 
 def _compute_dump_signature(func_name: str, args: tuple, kwargs: dict) -> tuple:
     """
-    Build a hashable signature for a call based on input tensor shapes,
-    dtypes, and scalar arguments. Used to dedup dumps in DEDUP mode.
-
-    Non-scalar, non-tensor arguments (e.g. wrapper ``self`` objects) are
-    skipped — they do not distinguish workloads.
+    Build a hashable signature from tensor shapes, dtypes, and scalar args.
+    Non-scalar, non-tensor arguments (e.g. wrapper ``self``) are skipped.
     """
     parts: List[Any] = [func_name]
     for a in args:
@@ -352,14 +343,10 @@ def _dedup_should_skip(
     """
     Decide whether to skip dumping this call under DEDUP mode.
 
-    Wrapper-class run/forward calls are gated on a per-wrapper armed flag set
-    by the most recent plan() on the same wrapper — this preserves plan/run
-    pairing required by downstream sanitization. All other calls (plan() and
-    plain-function APIs) are gated on a shape signature with a per-key cap.
-
-    Each plan() resets the arm flag to its own outcome (kept → armed,
-    cap-skipped → cleared) so that a cap-skipped plan cannot leave a stale
-    arm that lets a subsequent run() dump without a paired plan.
+    Wrapper run()/forward() calls dump only if a preceding plan() on the same
+    wrapper was kept, preserving plan/run pairing. All other calls are gated
+    on a shape signature with a per-key cap. A cap-skipped plan() also clears
+    the pending-run flag so subsequent run()s skip.
     """
     if not _DUMP_DEDUP:
         return False
@@ -368,7 +355,9 @@ def _dedup_should_skip(
         func_name.endswith(s) for s in _RUN_SUFFIXES
     )
     if is_wrapper_run:
-        return not _dump_armed.pop(self_id, False)
+        pending = self_id in _dump_pending_run
+        _dump_pending_run.discard(self_id)
+        return not pending
 
     is_plan = func_name.endswith(_PLAN_SUFFIX)
     sig = _compute_dump_signature(func_name, args, kwargs)
@@ -377,9 +366,9 @@ def _dedup_should_skip(
 
     if is_plan and self_id is not None:
         if skip:
-            _dump_armed.pop(self_id, None)
+            _dump_pending_run.discard(self_id)
         else:
-            _dump_armed[self_id] = True
+            _dump_pending_run.add(self_id)
 
     if not skip:
         _dump_seen_keys[sig] = count + 1
@@ -431,7 +420,7 @@ def _dump_function_inputs(
         return None
 
     if _dedup_should_skip(func_name, args, kwargs, self_id):
-        _logger.debug(f"Skipping dump for {func_name} (dedup)")
+        _logger.debug(f"Skipping dump for {func_name} (filtered by dedup)")
         return None
 
     if _dump_count >= _DUMP_MAX_COUNT:
@@ -1706,16 +1695,10 @@ def flashinfer_api(func: Callable = None, *, trace=None) -> Callable:
         - Comma-separated list of patterns to exclude for dumping (fnmatch-style)
 
     FLASHINFER_DUMP_DEDUP : int (default: 0)
-        - 0: Dump every API call (subject to count and size caps)
-        - 1: Skip dumps whose input shape signature has already been captured
-          FLASHINFER_DUMP_MAX_PER_KEY times. For wrapper-class APIs, the first
-          run()/forward() after each plan() on the same wrapper is dumped and
-          subsequent layer-redundant calls are skipped — preserving plan/run
-          pairing while avoiding per-layer duplication on transformer forwards.
+        - Set to 1 to cap dumps per unique input shape signature
 
     FLASHINFER_DUMP_MAX_PER_KEY : int (default: 2)
-        - Maximum dumps retained per unique input shape signature when
-          FLASHINFER_DUMP_DEDUP=1.
+        - Per-signature cap when FLASHINFER_DUMP_DEDUP=1
 
     Examples
     --------

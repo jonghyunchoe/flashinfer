@@ -618,7 +618,7 @@ class TestAPIDumpDedup:
         return mod
 
     def test_dedup_disabled_by_default(self):
-        """DEDUP=0 must never skip — preserves existing behavior for all callers."""
+        """Test that DEDUP=0 never skips dumps."""
         mod = self._reload_module(dedup=False)
         tensor = torch.zeros(4, 8)
 
@@ -635,7 +635,7 @@ class TestAPIDumpDedup:
         )
 
     def test_plain_function_caps_at_max_per_key(self):
-        """DEDUP=1: same signature dumped at most MAX_PER_KEY times for plain APIs."""
+        """Test that DEDUP=1 caps same-signature dumps at MAX_PER_KEY for plain APIs."""
         mod = self._reload_module(dedup=True, max_per_key=2)
         tensor = torch.zeros(4, 8)
 
@@ -654,7 +654,7 @@ class TestAPIDumpDedup:
         )
 
     def test_wrapper_plan_run_pairing(self):
-        """plan() arms the next run() on the same wrapper; redundant layer runs skip."""
+        """Test that plan() makes the next run() pending and redundant layer runs skip."""
         mod = self._reload_module(dedup=True, max_per_key=2)
         wrapper_id = 42
         indptr = torch.zeros(33, dtype=torch.int32)
@@ -667,12 +667,12 @@ class TestAPIDumpDedup:
         )
         assert plan is False, "novel plan() must be kept"
         run0 = mod._dedup_should_skip("MyWrapper.run", (q,), {}, self_id=wrapper_id)
-        assert run0 is False, "first run() after plan() must be kept (armed)"
+        assert run0 is False, "first run() after plan() must be kept (pending)"
         for layer in range(1, 16):
             run_n = mod._dedup_should_skip(
                 "MyWrapper.run", (q,), {}, self_id=wrapper_id
             )
-            assert run_n is True, f"layer {layer} run() must skip (no longer armed)"
+            assert run_n is True, f"layer {layer} run() must skip (no longer pending)"
 
         # Forward step 2 with same KV signature: plan still under cap → keep.
         plan2 = mod._dedup_should_skip(
@@ -682,13 +682,13 @@ class TestAPIDumpDedup:
         run2 = mod._dedup_should_skip("MyWrapper.run", (q,), {}, self_id=wrapper_id)
         assert run2 is False
 
-        # Forward step 3: plan over MAX_PER_KEY=2 → skip; arm cleared, so run skips too.
+        # Forward step 3: plan over MAX_PER_KEY=2 → skip; pending cleared, so run skips too.
         plan3 = mod._dedup_should_skip(
             "MyWrapper.plan", (indptr, indices), {}, self_id=wrapper_id
         )
         assert plan3 is True, "third plan() with same sig must skip (cap reached)"
         run3 = mod._dedup_should_skip("MyWrapper.run", (q,), {}, self_id=wrapper_id)
-        assert run3 is True, "run() after skipped plan() must skip (no fresh arm)"
+        assert run3 is True, "run() after skipped plan() must skip (not pending)"
 
 
 if __name__ == "__main__":
